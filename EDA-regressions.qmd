@@ -563,15 +563,20 @@ incarc_treatment_panel <- panel_data |>
 
 
 # join HIGH with control
-control_hetero_panel <- panel_data |> filter(G == 0)
+control_hetero_panel <- panel_data |> 
+  filter(G == 0) |>
+  left_join(incarc_pop_2010_block,
+            by = c("state_fips" = "STATE", "district" = "CD")) |>
+  filter(!is.na(pct_incarc)) |>
+  mutate(incarc_level = if_else(pct_incarc >= incarc_threshold, 1, 0))
 
-panel_high <- bind_rows(incarc_treatment_panel |> filter(incarc_level == 1),
-                        control_hetero_panel) |>
-  select(all_of(names(control_hetero_panel)))
+panel_high <- bind_rows(incarc_treatment_panel, control_hetero_panel) |>
+  filter(incarc_level == 1) |>
+  select(all_of(names(panel_data)))
 
 # join LOW with control
-panel_low <- bind_rows(incarc_treatment_panel |> filter(incarc_level == 0),
-                       control_hetero_panel) |>
+panel_low <- bind_rows(incarc_treatment_panel, control_hetero_panel) |>
+  filter(incarc_level == 0) |>
   select(all_of(names(panel_data)))
 
 # run separate did
@@ -587,7 +592,9 @@ att_high <- att_gt(
   base_period = "varying",
   est_method = "dr", #doubly robust - default
   allow_unbalanced_panel = TRUE,
-  panel = FALSE
+  anticipation = 1,
+  panel = FALSE,
+  clustervars = "state_fips"
 )
 
 set.seed(2026)
@@ -602,7 +609,9 @@ att_low <- att_gt(
   base_period = "varying",
   est_method = "dr", #doubly robust - default
   allow_unbalanced_panel = TRUE,
-  panel = FALSE
+  anticipation = 1,
+  panel = FALSE,
+  clustervars = "state_fips"
 ) 
 
 agg_simple_high <- aggte(att_high, type = "simple", na.rm = TRUE )   
