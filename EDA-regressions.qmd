@@ -1,0 +1,617 @@
+---
+title: "thesis-reg-analysis"
+format: 
+  pdf:
+    include-in-header: 
+      text: |
+        \usepackage{booktabs}
+        \usepackage{threeparttable}
+        \usepackage{caption}
+---
+
+**To what extent did state policies ending prison gerrymandering affect Democratic vote share in U.S. House of Representatives races, comparing policy-adopting and non-adopting states from 2000 to 2024?**
+
+- This file:
+
+  - cleans US House elections returns
+
+  - conducts preliminary data analysis of these voting trends
+
+  - estimates a model to assess the causal impact of prison gerrymandering reform on Democratic vote share
+
+    - plots the event study for this regression
+
+  - investigates the relationship between prison location and population (preliminary data analysis)
+
+  - estimates a heterogeneity model to see how the impact of prison gerrymandering differs according to the incarcerated population in a district.
+
+```{r}
+
+# load packages and data
+#| warning: false
+#| message: false
+library(readr)
+library(tidyverse)
+library(tidymodels)
+library(tigris)
+library(sf)
+library(patchwork)
+library(did)
+library(fixest)
+library(showtext)
+library(systemfonts)
+font_add_google("Carlito", "Calibri") 
+showtext_auto()
+library(knitr)
+library(kableExtra)
+library(scales)
+library(foreign)
+library(jsonlite)
+
+```
+
+```{r}
+
+# download data
+house_1976_2024 <- read_csv("data/1976-2024-house.tab") # from MIT Election Data & Science Lab
+
+# filter for US states
+house_1976_2024 <- house_1976_2024 |>
+  mutate(vote_share = round(candidatevotes/totalvotes, 3)) |>
+  filter(state != "DISTRICT OF COLUMBIA")
+```
+
+```{r}
+# EDA of vote shares
+
+get_avg_shares <- function(state_abbr, before_years, after_years) {
+  house_1976_2024 %>%
+    filter(state_po == state_abbr, party == "DEMOCRAT", stage == "GEN", !writein,
+           year %in% c(before_years, after_years)) %>%
+    group_by(year, district) %>%
+    summarise(dem_vote_share = sum(candidatevotes) / first(totalvotes), .groups = "drop") %>%
+    mutate(period = if_else(year %in% before_years, "Before", "After")) 
+}
+
+
+co_shares <- get_avg_shares("CO", c(2018, 2020), c(2022, 2024))
+nj_shares <- get_avg_shares("NJ", c(2018, 2020), c(2022, 2024))
+va_shares <- get_avg_shares("VA", c(2018, 2020), c(2022, 2024))
+wa_shares <- get_avg_shares("WA", c(2018, 2020), c(2022, 2024))
+md_shares <- get_avg_shares("MD", c(2008, 2010), c(2012, 2014))
+ca_shares <- get_avg_shares("CA", c(2018, 2020), c(2022, 2024))
+
+plot_state_shares <- function(shares, state_name, before_years, after_years) {
+  election_panel <- function(period_label, years, fill_colour) {
+    ggplot(filter(shares, period == period_label), aes(x = dem_vote_share)) +
+      geom_histogram(
+        binwidth = 0.05,
+        fill = fill_colour,
+        colour = "white",
+        linewidth = 0.25
+      ) +
+      scale_x_continuous(
+        limits = c(0, 1),
+        breaks = seq(0, 1, by = 0.25),
+        labels = scales::label_percent(accuracy = 1)
+      ) +
+      labs(
+        title = paste(paste(years, collapse = " and "), "Elections"),
+        x = "Democratic Vote Share",
+        y = "Number of Congressional Districts"
+      ) +
+      theme_minimal(base_size = 11) +
+      theme(
+        plot.title = element_text(
+          size = 22, face = "bold", colour = "#243447",
+          margin = margin(b = 8)
+        ),
+        axis.title.x = element_text(size = 24, margin = margin(t = 8)),
+        axis.title.y = element_text(size = 24, margin = margin(r = 8)),
+        axis.text = element_text(size = 24, colour = "#465568"),
+        panel.grid.major = element_line(colour = "#DDE5ED", linewidth = 0.4),
+        panel.grid.minor = element_blank(),
+        plot.margin = margin(8, 12, 8, 12)
+      )
+  }
+  
+  before_plot <- election_panel("Before", before_years, "#56B4E9")
+  after_plot <- election_panel("After", after_years, "#D55E00")
+  
+  (before_plot + after_plot) +
+    plot_annotation(
+      title = paste(
+        "Democratic Vote Share in", state_name, "Congressional Districts"
+      ),
+      theme = theme(
+        plot.title = element_text(
+          size = 35, face = "bold", colour = "#243447", hjust = 0.5,
+          margin = margin(b = 8)
+        ),
+        plot.background = element_rect(fill = "white", colour = NA),
+        plot.margin = margin(10, 10, 8, 10)
+      )
+    )
+}
+
+before_years <- c(2018, 2020)
+after_years <- c(2022, 2024)
+
+state_plots <- list(
+  ca = plot_state_shares(ca_shares, "California", before_years, after_years),
+  co = plot_state_shares(co_shares, "Colorado", before_years, after_years),
+  nj = plot_state_shares(nj_shares, "New Jersey", before_years, after_years),
+  va = plot_state_shares(va_shares, "Virginia", before_years, after_years),
+  wa = plot_state_shares(wa_shares, "Washington", before_years, after_years),
+  md = plot_state_shares(md_shares, "Maryland", c(2008, 2010), c(2012, 2014))
+)
+
+md_plot <- state_plots$md
+md_plot
+
+ca_plot <- state_plots$ca
+ca_plot
+
+co_plot <- state_plots$co
+co_plot
+
+nj_plot <- state_plots$nj
+nj_plot
+
+va_plot <- state_plots$va
+va_plot
+
+wa_plot <- state_plots$wa
+wa_plot
+
+dir.create("figures", showWarnings = FALSE)
+
+for (state in names(state_plots)) {
+  ggsave(
+    filename = file.path("figures", paste0(state, "_dem_vote_share.png")),
+    plot = state_plots[[state]],
+    width = 7, height = 3.5, units = "in", dpi = 300, bg = "white"
+  )
+}
+```
+
+```{r}
+# build panel data
+
+# store adoption year per treated state, create indicator var of state treated or not
+adoption_years <- tribble(
+  ~state_po, ~G,
+  "CA", 2022,
+  "CO", 2022,
+  "NJ", 2022,
+  "VA", 2022,
+  "WA", 2022,
+  "MD", 2012
+)
+
+#placeholder rows - not real candidates due to RCV reporting
+void_cand_pattern <- regex(
+  "WRITE.?IN|SCATTER|BLANK|VOID|UNDER ?VOTE|OVER ?VOTE|EXHAUSTED|^(ALL )?OTHERS?$|MISCELLANEOUS|^WORKING FAMILIES$|^INDEPENDENT$",
+  ignore_case = TRUE
+)
+
+winners <- house_1976_2024 |>
+  filter(stage == "GEN", !writein, year >= 2000) |>
+  mutate(party = coalesce(party, "")) |>
+  group_by(year, state_po, district, candidate) |>
+  summarize(
+    votes  = sum(candidatevotes, na.rm = TRUE),
+    is_dem = any(str_detect(party, "^DEMOCRAT")),
+    is_rep = any(str_detect(party, "^REPUBLICAN")),
+    parties = paste(unique(party), collapse = "/"),
+    .groups = "drop_last"
+  ) |>
+  slice_max(votes, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+# print third party winners -> not a lot, so its okay to drop
+winners |> 
+  filter(!is_dem, !is_rep)
+
+
+# impute values for uncontested races
+# drop races with 3rd party win, calc 2 party vote share
+race_flags <- house_1976_2024 |>
+  filter(stage == "GEN", 
+         !writein, 
+         year >= 2000, # prevent void cands from RCV data reporting:
+         !str_detect(candidate, void_cand_pattern)) |> 
+  mutate(party = coalesce(party, ""),
+         is_dem = str_detect(party, "^DEMOCRAT"),
+         is_rep = str_detect(party, "^REPUBLICAN")) |>
+  group_by(year, state_po, state_fips, district) |>
+  mutate(is_dem_cand = candidate %in% candidate[is_dem],
+         is_rep_cand = candidate %in% candidate[is_rep]) |>
+  group_by(candidate, .add=TRUE) |>
+  mutate(cand_votes = sum(candidatevotes, na.rm = TRUE)) |>
+  group_by(year, state_po, state_fips, district) |>
+  summarize( # 2 party vote share calc:
+    dem_votes = sum(candidatevotes[is_dem_cand], na.rm = TRUE), 
+    rep_votes = sum(candidatevotes[is_rep_cand], na.rm = TRUE),
+    n_dem = n_distinct(candidate[is_dem_cand]),
+    n_rep = n_distinct(candidate[is_rep_cand]),
+    winner = (is_dem_cand | is_rep_cand)[which.max(cand_votes)],
+    .groups = "drop"
+  ) |>
+  filter(winner) |> # drops races won by 3rd party
+  mutate(
+    uncontested = case_when(
+      n_dem > 0 & n_rep == 0 ~ "D unopposed",
+      n_rep > 0 & n_dem == 0 ~ "R unopposed",
+      TRUE ~ "contested"
+    ),
+    uncontested_flag = as.integer(uncontested != "contested"),
+    Y_raw = if_else(uncontested == "contested",
+                    dem_votes/(dem_votes + rep_votes), NA_real_),
+    Y_DemVoteShare = case_when( # impute with 75/25 rule
+      uncontested == "D unopposed" ~ 0.75,
+      uncontested == "R unopposed" ~ 0.25,
+      TRUE ~ Y_raw
+    )
+  ) 
+
+
+race_flags |> filter(uncontested != "contested") |> count(year, uncontested) |> print(n = Inf)
+race_flags |> left_join(adoption_years, by = "state_po") |>
+  mutate(treated = if_else(is.na(G), "control", "treated")) |>
+  group_by(year, treated) |>
+  summarize(pct_uncontested = mean(uncontested_flag), .groups = "drop") |>
+  pivot_wider(names_from = treated, values_from = pct_uncontested) |>
+  print(n = Inf)
+
+# check that uncontested races split equally between control and treatment races:
+race_flags |> left_join(adoption_years, by = "state_po") |>
+  mutate(treated = !is.na(G)) |>
+  count(year, treated, uncontested) |> print(n = Inf)
+
+
+# panel data
+panel_data <- race_flags |>
+  left_join(adoption_years, by="state_po") |>
+  mutate(G = replace_na(G,0),
+         id = as.integer(paste0(str_pad(state_fips, 2, pad = "0"),
+                                str_pad(district, 2, pad = "0"))))
+```
+
+```{r}
+
+# estimate model
+
+
+#  unbalanced panel since some state-district combos exist in one year but not another (CA-53)
+set.seed(2026)
+# regress
+output <- att_gt(
+  yname = "Y_DemVoteShare",
+  tname = "year",
+  idname = "id",
+  gname = "G",
+  xformla = ~ 1, #uncontested_flag, 1, or  add uncontested_flag, redist, incumbent 
+  data = panel_data,
+  control_group = "notyettreated",
+  clustervars = "state_po", 
+  base_period = "varying",
+  est_method = "dr", 
+  allow_unbalanced_panel = TRUE,
+  panel = FALSE, # no district fixed effects
+  anticipation = 1
+)
+
+num <- function(x) gsub("-", "$-$", sprintf("%.4f", x))  # proper minus signs
+
+att_tab <- output |>
+  tidy() |>
+  mutate(
+    star = if_else(conf.low > 0 | conf.high < 0, "*", "", missing = ""),
+    att  = paste0(num(estimate), star),
+    att  = if_else(time >= group, paste0("\\textbf{", att, "}"), att),
+    se   = paste0("(", num(std.error), ")"),
+    band = paste0("[", num(conf.low), ", ", num(conf.high), "]")
+  ) |>
+  select(group, time, att, se, band) |>
+  pivot_wider(names_from = group, values_from = c(att, se, band),
+              names_vary = "slowest") |>
+  arrange(time)
+
+
+
+num <- function(x) gsub("-", "$-$", sprintf("%.4f", x))  # proper minus signs
+agg_simple <- aggte(output, type = "simple", na.rm = TRUE)
+att_all <- agg_simple$overall.att
+se_all  <- agg_simple$overall.se
+pooled  <- paste0(num(att_all), " (", num(se_all), ") \\quad [",
+                  num(att_all - 1.96 * se_all), ", ",
+                  num(att_all + 1.96 * se_all), "]")
+
+tab <- att_tab |>
+  kbl(format = "latex", booktabs = TRUE, escape = FALSE,
+      col.names = c("Election", "ATT", "SE", "95\\% band",
+                    "ATT", "SE", "95\\% band"),
+      align = "lcccccc") |>
+  add_header_above(c(" " = 1,
+                     "Maryland (2012 cohort)" = 3,
+                     "CA, CO, NJ, VA, WA (2022 cohort)" = 3)) |>
+  footnote(
+    general = "Each estimate is ATT(g,t) from the Callaway and Sant'Anna (2021) estimator: the change in average Democratic vote share for adoption cohort g in election t, relative to not-yet-treated states. Bold estimates are post-adoption. The pooled ATT is a simple weighted average of all post-adoption group-time effects, reported as estimate (SE) [95\\\\% CI]. Standard errors clustered by state; 95\\\\% simultaneous confidence bands; * signifies the band excludes zero.",
+    general_title = "Notes:", threeparttable = TRUE,
+    footnote_as_chunk = TRUE, escape = FALSE
+  ) |>
+  kable_styling(latex_options = "hold_position", font_size = 10)
+
+new_row <- paste0("\\midrule\n\\textit{Pooled ATT} & \\multicolumn{6}{c}{",
+                  pooled, "} \\\\\n\\bottomrule")
+knitr::asis_output(sub("\\bottomrule", new_row, tab, fixed = TRUE))
+
+```
+
+```{r}
+# event study
+
+agg_dynamic <- aggte(output, type = "dynamic", na.rm = TRUE)  
+summary(agg_dynamic)
+ggdid(agg_dynamic) + # plots the event study
+  labs(title = "Differences in Democratic Vote Share Change Between Reform and Control States, Before and After Reform",
+       x = "Election Year",
+       y = "Changes in Democratic Vote Share")
+
+ggdid(output) +   # separates event study plot by treatment years
+  facet_wrap(~grtitle, ncol = 1, scales = "free",
+             labeller = as_labeller(c(
+               "Group 2012" = "Treated in 2012 (MD)",
+               "Group 2022" = "Treated in 2022 (CA, CO, NJ, VA, WA)"
+             ))) +
+  theme(
+    text = element_text(family = "Calibri"),
+    plot.title = element_text(color = "black",
+                              size = 18,
+                              face = "bold"),
+    plot.subtitle = element_text(color = "black",
+                                 size = 15),
+    strip.text = element_text(color = "black"),
+    axis.title = element_text(color = "black",
+                              size = 14,
+                              face = "bold"),
+    legend.text = element_text(size = 14),
+  ) +
+  labs(title = "Democratic Vote Share Changes Between \nTreatment and Control States",
+       subtitle = "Before and After Reform",
+       x = "Election Years",
+       y = "Change in Democratic Vote Share \n(percentage points)") +
+  scale_color_manual(
+    values = c("#56B4E9", "#D55E00"),
+    labels = c("Pre-reform", "Post-reform")) 
+
+```
+
+```{r}
+# prison v population eda
+
+# count prisons per district from ppi file
+gq <- read.dbf("data/PRISONPOP_US_GQ_block10_4_21_11/_US_GQ_BLOCK10.DBF", as.is = TRUE) 
+
+prisons_by_cd <- gq |>
+  mutate(
+    state = str_pad(str_trim(STATE), 2, pad = "0"),
+    cd    = str_pad(str_trim(CD),    2, pad = "0")
+  ) |>
+  group_by(state, cd) |>
+  summarise(
+    n_prisons  = sum(QGIC > 0),
+    prison_pop = sum(QGIC),
+    .groups = "drop"
+  )
+
+# Census API. Sign up for free one at https://api.census.gov/data/key_signup.html,
+# then run once:  tidycensus::census_api_key("YOUR_KEY", install = TRUE)
+
+key <- Sys.getenv("CENSUS_API_KEY")
+
+# census api data
+url <- paste0(
+  "https://api.census.gov/data/2010/dec/sf1",
+  "?get=P001001&for=congressional%20district:*&in=state:*",
+  "&key=", key
+)
+
+txt <- paste(readLines(url, warn = FALSE), collapse = "\n")
+raw <- fromJSON(txt)
+
+cd_pop <- raw[-1, , drop = FALSE] |>
+  as.data.frame() |>
+  setNames(raw[1, ]) |>
+  as_tibble() |>
+  transmute(
+    state,
+    cd = `congressional district`,
+    population = as.numeric(P001001)
+  ) |>
+  filter(!state %in% c("72", "11")) # drop PR and DC 
+
+# join pop and prisons
+cd_data <- cd_pop |>
+  left_join(prisons_by_cd, by = c("state", "cd")) |>
+  mutate(across(c(n_prisons, prison_pop), ~ replace_na(.x, 0L)))
+
+# plot reln pop vs prison
+ggplot(cd_data, aes(x = population, y = n_prisons)) +
+  geom_jitter(alpha = 0.4, width = 0, height = 0.2) +
+  scale_x_continuous(labels = scales::comma) +
+  labs(
+    title = "Relationship Between Prisons and Population in Congressional Districts",
+    x = "District population, 2010",
+    y = "Number of prisons in district"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold", hjust = 0.5, size = 13))
+
+# rural / urban classification from census methodology
+# using POPPCT_RURAL: mostly urban < 50%, mostly rural 50-99.9%, completely rural 100%
+
+
+prisons_by_county <- gq |>
+  mutate(
+    geoid = paste0(str_pad(str_trim(STATE),  2, pad = "0"),
+                   str_pad(str_trim(COUNTY), 3, pad = "0"))
+  ) |>
+  group_by(geoid) |>
+  summarise(n_prisons = sum(QGIC > 0), .groups = "drop")
+
+# census county urban/rural file (no key needed)
+xls <- tempfile(fileext = ".xls")
+download.file(
+  "https://www2.census.gov/geo/docs/reference/ua/PctUrbanRural_County.xls",
+  xls, mode = "wb"
+)
+ur <- readxl::read_excel(xls)
+
+county_data <- ur |>
+  transmute(
+    geoid = paste0(str_pad(as.integer(STATE),  2, pad = "0"),
+                   str_pad(as.integer(COUNTY), 3, pad = "0")),
+    population = as.numeric(POP_COU),
+    pct_rural  = as.numeric(POPPCT_RURAL)
+  ) |>
+  filter(!str_sub(geoid, 1, 2) %in% c("72", "11")) |>  # drop PR and DC
+  left_join(prisons_by_county, by = "geoid") |>
+  mutate(
+    n_prisons = replace_na(n_prisons, 0L),
+    county_class = case_when(
+      pct_rural < 50  ~ "Mostly urban",
+      pct_rural < 100 ~ "Mostly rural",
+      TRUE            ~ "Completely rural"
+    ),
+    county_class = factor(county_class,
+                          levels = c("Mostly urban", "Mostly rural", "Completely rural"))
+  )
+
+shares <- county_data |>
+  group_by(county_class) |>
+  summarise(counties = n(), residents = sum(population), prisons = sum(n_prisons)) |>
+  mutate(
+    `Share of U.S. residents` = residents / sum(residents),
+    `Share of prisons`        = prisons / sum(prisons)
+  )
+
+shares  # check the numbers
+
+# plot share of residents vs share of prisons
+
+shares |>
+  select(county_class, starts_with("Share")) |>
+  pivot_longer(-county_class, names_to = "measure", values_to = "share") |>
+  mutate(measure = factor(measure, levels = c("Share of U.S. residents", "Share of prisons"))) |>
+  ggplot(aes(x = county_class, y = share, fill = measure)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_text(aes(label = percent(share, accuracy = 1)),
+            position = position_dodge(width = 0.8), vjust = -0.4, size = 3.5) +
+  scale_y_continuous(labels = percent, limits = c(0, 1),
+                     expand = expansion(mult = c(0, 0.05))) +
+  scale_fill_manual(values = c("#F0E442", "#5E3C99")) +
+  labs(
+    title = "Share of Residents and Prisons by Urban/Rural County Type",
+    x = NULL, y = NULL, fill = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5, size = 13),
+    panel.grid.major.x = element_blank()
+  )
+
+
+
+
+```
+
+```{r}
+# heterogeneity analysis
+
+incarc_pop_2010_block <- st_read("data/PRISONPOP_US_GQ_block10_4_21_11/_US_GQ_block10.shp")
+
+# only keep cols of interest, non DC states
+incarc_pop_2010_block <- incarc_pop_2010_block |>
+  filter(STATE != "11") |> # exclude DC
+  #  #QGIC = pop in institutionalized group quarters,  correctional facilities
+  select(STATE, CD, QGIC, POP, MINORITY18) |>
+  group_by(STATE, CD) |> # flatten the numbers to the CD level
+  summarise(across(c(QGIC, POP, MINORITY18), \(x) sum(x, na.rm = TRUE)), .groups = "drop") |>
+  mutate(
+    STATE = as.numeric(STATE),
+    CD = as.numeric(CD),
+    pct_incarc = round(QGIC/POP, 3)) # calculate share of district incarcerated
+
+# using mean instead of median to diff between truly high/extreme levels of incarceration 
+incarc_threshold <- incarc_pop_2010_block |>
+  filter(STATE %in% c(6, 51, 8, 34, 24, 53)) |>
+  pull(pct_incarc) |>
+  mean(na.rm = TRUE)
+
+# separate treatment panel by HI and LO
+incarc_treatment_panel <- panel_data |>
+  filter(G != 0) |>
+  left_join(
+    incarc_pop_2010_block, 
+    by = c("state_fips" = "STATE", 
+           "district" = "CD")
+  ) |>
+  filter(!is.na(pct_incarc)) |> # drop the rows w/ district apportioned after 2010
+  mutate(incarc_level = if_else(pct_incarc >= incarc_threshold, 1, 0)) # HI=1, LO=0
+
+
+# join HIGH with control
+control_hetero_panel <- panel_data |> filter(G == 0)
+
+panel_high <- bind_rows(incarc_treatment_panel |> filter(incarc_level == 1),
+                        control_hetero_panel) |>
+  select(all_of(names(control_hetero_panel)))
+
+# join LOW with control
+panel_low <- bind_rows(incarc_treatment_panel |> filter(incarc_level == 0),
+                       control_hetero_panel) |>
+  select(all_of(names(panel_data)))
+
+# run separate did
+set.seed(2026)
+att_high <- att_gt(
+  yname = "Y_DemVoteShare",
+  tname = "year",
+  idname = "id",
+  gname = "G",
+  xformla = ~1, 
+  data = panel_high,
+  control_group = "notyettreated",
+  base_period = "varying",
+  est_method = "dr", #doubly robust - default
+  allow_unbalanced_panel = TRUE,
+  panel = FALSE
+)
+
+set.seed(2026)
+att_low <- att_gt(
+  yname = "Y_DemVoteShare",
+  tname = "year",
+  idname = "id",
+  gname = "G",
+  xformla = ~1, # no covariates for now, but can add ~ redistricted, etc later
+  data = panel_low,
+  control_group = "notyettreated",
+  base_period = "varying",
+  est_method = "dr", #doubly robust - default
+  allow_unbalanced_panel = TRUE,
+  panel = FALSE
+) 
+
+agg_simple_high <- aggte(att_high, type = "simple", na.rm = TRUE )   
+summary(agg_simple_high)
+
+agg_simple_low <- aggte(att_low, type = "simple", na.rm = TRUE )   
+summary(agg_simple_low)
+
+summary(aggte(att_high, type = "dynamic", na.rm = TRUE))
+summary(aggte(att_low,  type = "dynamic", na.rm = TRUE))
+
+```
